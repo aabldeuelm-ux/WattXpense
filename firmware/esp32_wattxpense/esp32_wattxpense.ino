@@ -57,7 +57,7 @@ const float VOLTAGE_CALIBRATION = 1.0;  // multiplier for the optional voltage s
 const float NOMINAL_VOLTAGE = 230.0;
 const float ASSUMED_POWER_FACTOR = 1.0;
 
-const unsigned long SAMPLE_INTERVAL_MS = 60000UL;
+const unsigned long SAMPLE_INTERVAL_MS = 5000UL;  // 5s: live demo over USB
 const unsigned long RELAY_POLL_INTERVAL_MS = 5000UL;
 
 // ---------------------------------------------------------------------------------------
@@ -66,6 +66,8 @@ const unsigned long RELAY_POLL_INTERVAL_MS = 5000UL;
 
 unsigned long lastSampleAt = 0;
 unsigned long lastRelayPollAt = 0;
+unsigned long lastWifiAttemptAt = 0;
+String serialLine;
 bool relayKnown = false;
 String relayAppliedState = "unknown";
 
@@ -83,14 +85,20 @@ String isoTimestampUtc() {
 }
 
 void connectWifi() {
-  if (WiFi.status() == WL_CONNECTED) {
+  // USB serial mode works with no Wi-Fi at all. Wi-Fi is optional: skip the
+  // placeholder SSID, never block long, retry at most once a minute.
+  if (WiFi.status() == WL_CONNECTED || String(WIFI_SSID) == "your-wifi") {
     return;
   }
+  if (lastWifiAttemptAt != 0 && millis() - lastWifiAttemptAt < 60000UL) {
+    return;
+  }
+  lastWifiAttemptAt = millis();
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   Serial.print("Connecting to Wi-Fi");
   unsigned long started = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - started < 30000UL) {
+  while (WiFi.status() != WL_CONNECTED && millis() - started < 10000UL) {
     delay(500);
     Serial.print(".");
   }
@@ -200,6 +208,8 @@ bool getJson(const String &path, String &responseBody) {
 // Telemetry
 // ---------------------------------------------------------------------------------------
 
+void sendSerialTelemetry(float current, float voltage);  // defined below
+
 void sendTelemetry() {
   float current = readCurrentRms();
   float voltage = readVoltageRms();
@@ -216,6 +226,8 @@ void sendTelemetry() {
       voltageAssumed ? "voltage assumed nominal; power derived, not measured"
                      : "ok";
   reading["simulated"] = false;
+
+  sendSerialTelemetry(current, voltage);  // USB plug-and-play, Wi-Fi or not
 
   String body;
   serializeJson(doc, body);
@@ -253,6 +265,7 @@ void acknowledgeRelay(const String &state) {
   DynamicJsonDocument doc(256);
   doc["state"] = state;
   doc["note"] = "example firmware; state applied by command, no physical feedback";
+
   String body;
   serializeJson(doc, body);
 
@@ -283,6 +296,52 @@ void pollRelay() {
   }
 }
 
+
+// ---------------------------------------------------------------------------------------
+// USB serial plug-and-play (no Wi-Fi): one JSON line per sample out,
+// relay commands as JSON lines in, relay_ack JSON line back.
+// ---------------------------------------------------------------------------------------
+
+void sendSerialTelemetry(float current, float voltage) {
+  DynamicJsonDocument doc(384);
+  doc["type"] = "telemetry";
+  doc["device_id"] = DEVICE_ID;
+  doc["current_a"] = current;
+  doc["voltage_v"] = voltage;
+  doc["power_w"] = current * voltage * ASSUMED_POWER_FACTOR;
+  doc["relay_state"] = relayAppliedState;
+  serializeJson(doc, Serial);
+  Serial.println();
+}
+
+void handleSerialLine(const String &line) {
+  DynamicJsonDocument doc(256);
+  if (deserializeJson(doc, line) != DeserializationError::Ok) return;
+  if (String(doc["type"] | "") != "relay") return;
+  String state = doc["state"] | "";
+  if (state != "on" && state != "off") return;
+  if (RELAY_HARDWARE_PRESENT) {
+    applyRelayState(state);
+  }
+  DynamicJsonDocument ack(192);
+  ack["type"] = "relay_ack";
+  ack["state"] = RELAY_HARDWARE_PRESENT ? relayAppliedState : String("error");
+  serializeJson(ack, Serial);
+  Serial.println();
+}
+
+void pollSerial() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n') {
+      handleSerialLine(serialLine);
+      serialLine = "";
+    } else if (c != '\r' && serialLine.length() < 512) {
+      serialLine += c;
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------------------
 // Arduino entry points
 // ---------------------------------------------------------------------------------------
@@ -303,10 +362,15 @@ void setup() {
   Serial.print("Device id: ");
   Serial.println(DEVICE_ID);
 
-  connectWifi();
+  DynamicJsonDocument hello(192);
+  hello["type"] = "hello";
+  hello["device_id"] = DEVICE_ID;
+  serializeJson(hello, Serial);
+  Serial.println();
 }
 
 void loop() {
+  pollSerial();
   connectWifi();
 
   unsigned long now = millis();
